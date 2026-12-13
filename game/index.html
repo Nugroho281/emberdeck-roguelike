@@ -1,0 +1,836 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>EMBERDECK — Dungeon Kitchen Deckbuilder</title>
+<style>
+  html,body{margin:0;padding:0;background:#160b06;height:100%;overflow:hidden;font-family:Georgia,'Times New Roman',serif;color:#f7e8d5}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(1200px 700px at 50% 25%,#3a1c0d 0%,#160b06 72%)}
+  canvas{display:block;touch-action:none;border-radius:10px;box-shadow:0 18px 60px rgba(0,0,0,.7)}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="720"></canvas></div>
+<script>
+'use strict';
+/* ================================================================
+   EMBERDECK — Dungeon Kitchen Deckbuilder
+   A roguelike deckbuilder: climb a branching map of battles,
+   elites, rests, shops and events; draft from 26 card types,
+   collect 12 relics, read enemy intents, and defeat the
+   Dragon Chef on the top floor. Energy, draw/discard/exhaust
+   piles, block, strength, vulnerable, weak and poison.
+   Mouse / touch, number keys 1-5, E or Enter ends the turn.
+   ================================================================ */
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+const W=1280,H=720;
+const params=new URLSearchParams(location.search);
+const SHOT=params.get('shot')||'';
+const BASE_SEED=parseInt(params.get('seed')||'1',10)||1;
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+let rng=mulberry32(BASE_SEED*7919+17);
+const ri=(a,b)=>a+Math.floor(rng()*(b-a+1));
+const pick=arr=>arr[Math.floor(rng()*arr.length)];
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const shuffle=a=>{for(let i=a.length-1;i>0;i--){const j=Math.floor(rng()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a};
+
+/* ---------- audio ---------- */
+let AC=null,muted=false;
+function beep(f,d,type,g){if(muted)return;try{AC=AC||new(window.AudioContext||window.webkitAudioContext)();
+  const o=AC.createOscillator(),gn=AC.createGain();o.type=type||'triangle';o.frequency.value=f;
+  gn.gain.setValueAtTime(g||0.06,AC.currentTime);gn.gain.exponentialRampToValueAtTime(0.0001,AC.currentTime+(d||0.12));
+  o.connect(gn).connect(AC.destination);o.start();o.stop(AC.currentTime+(d||0.12));}catch(e){}}
+const sCard=()=>beep(520,0.08,'triangle',0.05);
+const sHit=()=>beep(160,0.12,'sawtooth',0.07);
+const sBlock=()=>beep(300,0.1,'square',0.04);
+const sCoin=()=>{beep(1320,0.1,'sine',0.06);setTimeout(()=>beep(1760,0.16,'sine',0.06),70)};
+const sWin=()=>[523,659,784,1046].forEach((f,i)=>setTimeout(()=>beep(f,0.35,'triangle',0.08),i*120));
+const sLose=()=>[392,330,262,196].forEach((f,i)=>setTimeout(()=>beep(f,0.4,'triangle',0.08),i*150));
+
+/* ---------- cards: 26 types, rarity, upgrades ---------- */
+// fx fields: dmg,hits,aoe,block,draw,energy,str,vuln,weak,poison,heal,exhaust,self
+const CARDS={
+ strike:   {name:'Strike',cost:1,type:'Attack',rarity:'starter',art:'⚔',fx:{dmg:6},up:{dmg:9},text:'Deal 6 damage.'},
+ defend:   {name:'Defend',cost:1,type:'Skill',rarity:'starter',art:'🛡',fx:{block:5},up:{block:8},text:'Gain 5 Block.'},
+ bash:     {name:'Skillet Bash',cost:2,type:'Attack',rarity:'starter',art:'🍳',fx:{dmg:8,vuln:2},up:{dmg:11,vuln:3},text:'Deal 8 damage. Apply 2 Vulnerable.'},
+ ember:    {name:'Ember Toss',cost:0,type:'Attack',rarity:'common',art:'🔥',fx:{dmg:4},up:{dmg:7},text:'Deal 4 damage.'},
+ cleaver:  {name:'Cleaver Chop',cost:1,type:'Attack',rarity:'common',art:'🔪',fx:{dmg:9},up:{dmg:13},text:'Deal 9 damage.'},
+ twinfork: {name:'Twin Forks',cost:1,type:'Attack',rarity:'common',art:'🍴',fx:{dmg:4,hits:2},up:{dmg:6,hits:2},text:'Deal 4 damage twice.'},
+ broth:    {name:'Hearty Broth',cost:1,type:'Skill',rarity:'common',art:'🍲',fx:{block:6,draw:1},up:{block:9,draw:1},text:'Gain 6 Block. Draw 1 card.'},
+ spice:    {name:'Spice Cloud',cost:1,type:'Skill',rarity:'common',art:'🌶',fx:{weak:2,aoe:1},up:{weak:3,aoe:1},text:'Apply 2 Weak to ALL enemies.'},
+ sear:     {name:'Searing Pan',cost:1,type:'Attack',rarity:'common',art:'🍳',fx:{dmg:5,poison:3},up:{dmg:7,poison:5},text:'Deal 5 damage. Apply 3 Poison.'},
+ apron:    {name:'Iron Apron',cost:2,type:'Skill',rarity:'common',art:'🥼',fx:{block:12},up:{block:17},text:'Gain 12 Block.'},
+ snack:    {name:'Trail Snack',cost:0,type:'Skill',rarity:'common',art:'🍞',fx:{heal:4,exhaust:1},up:{heal:7,exhaust:1},text:'Heal 4 HP. Exhaust.'},
+ sharpen:  {name:'Sharpen Knives',cost:1,type:'Power',rarity:'uncommon',art:'🗡',fx:{str:2},up:{str:3},text:'Gain 2 Strength.'},
+ flurry:   {name:'Knife Flurry',cost:2,type:'Attack',rarity:'uncommon',art:'🌀',fx:{dmg:3,hits:4},up:{dmg:4,hits:4},text:'Deal 3 damage 4 times.'},
+ flambe:   {name:'Flambé',cost:2,type:'Attack',rarity:'uncommon',art:'🔥',fx:{dmg:9,aoe:1},up:{dmg:13,aoe:1},text:'Deal 9 damage to ALL enemies.'},
+ stockpot: {name:'Stockpot Guard',cost:2,type:'Skill',rarity:'uncommon',art:'🫕',fx:{block:10,draw:2},up:{block:14,draw:2},text:'Gain 10 Block. Draw 2 cards.'},
+ tasting:  {name:'Tasting Menu',cost:1,type:'Skill',rarity:'uncommon',art:'📜',fx:{draw:3},up:{draw:4},text:'Draw 3 cards.'},
+ adrenaline:{name:'Adrenaline',cost:0,type:'Skill',rarity:'uncommon',art:'⚡',fx:{energy:2,exhaust:1},up:{energy:3,exhaust:1},text:'Gain 2 Energy. Exhaust.'},
+ venom:    {name:'Venom Glaze',cost:1,type:'Skill',rarity:'uncommon',art:'☠',fx:{poison:7},up:{poison:11},text:'Apply 7 Poison.'},
+ intimidate:{name:'Head Chef Glare',cost:1,type:'Skill',rarity:'uncommon',art:'👁',fx:{vuln:2,aoe:1},up:{vuln:3,aoe:1},text:'Apply 2 Vulnerable to ALL enemies.'},
+ feast:    {name:'Heroes Feast',cost:2,type:'Skill',rarity:'uncommon',art:'🍗',fx:{heal:10,exhaust:1},up:{heal:16,exhaust:1},text:'Heal 10 HP. Exhaust.'},
+ guillotine:{name:'Guillotine',cost:3,type:'Attack',rarity:'rare',art:'🪓',fx:{dmg:26},up:{dmg:36},text:'Deal 26 damage.'},
+ inferno:  {name:'Inferno Wok',cost:3,type:'Attack',rarity:'rare',art:'🌋',fx:{dmg:16,aoe:1,poison:4},up:{dmg:22,aoe:1,poison:6},text:'Deal 16 damage and 4 Poison to ALL.'},
+ banquet:  {name:'Grand Banquet',cost:2,type:'Power',rarity:'rare',art:'👑',fx:{str:3,block:8},up:{str:4,block:12},text:'Gain 3 Strength and 8 Block.'},
+ secondwind:{name:'Second Wind',cost:1,type:'Skill',rarity:'rare',art:'💨',fx:{energy:1,draw:2},up:{energy:2,draw:2},text:'Gain 1 Energy. Draw 2 cards.'},
+ dragonsbreath:{name:"Dragon's Breath",cost:2,type:'Attack',rarity:'rare',art:'🐉',fx:{dmg:7,hits:3,vuln:1},up:{dmg:9,hits:3,vuln:2},text:'Deal 7 damage 3 times. 1 Vulnerable.'},
+ goldenladle:{name:'Golden Ladle',cost:0,type:'Skill',rarity:'rare',art:'🥄',fx:{block:4,energy:1},up:{block:7,energy:1},text:'Gain 4 Block and 1 Energy.'},
+};
+const POOL=Object.keys(CARDS).filter(k=>CARDS[k].rarity!=='starter');
+function cardText(id,up){const c=CARDS[id];if(!up)return c.text;
+  return c.text.replace(/\d+/g,m=>{const fx=c.fx,upfx=c.up;
+    for(const k of['dmg','block','draw','energy','str','vuln','weak','poison','heal'])
+      if(fx[k]!==undefined&&String(fx[k])===m&&upfx[k]!==undefined)return String(upfx[k]);
+    return m})}
+function mkCard(id,up){return{id,up:!!up}}
+function fxOf(card){return card.up?Object.assign({},CARDS[card.id].fx,CARDS[card.id].up):CARDS[card.id].fx}
+
+/* ---------- relics: 12 ---------- */
+const RELICS={
+ emberheart:{name:'Ember Heart',art:'❤',text:'+12 Max HP, heal 12.'},
+ castiron:  {name:'Cast-Iron Lid',art:'🍳',text:'Start each combat with 8 Block.'},
+ whetstone: {name:'Whetstone',art:'🪨',text:'Start each combat with 1 Strength.'},
+ spicejar:  {name:'Spice Jar',art:'🧂',text:'Enemies start combat with 1 Weak.'},
+ ladle:     {name:'Silver Ladle',art:'🥄',text:'Heal 4 HP after each battle.'},
+ cookbook:  {name:'Old Cookbook',art:'📖',text:'Draw 1 extra card on turn 1.'},
+ coffeebean:{name:'Coffee Bean',art:'☕',text:'+1 Energy on turn 1.'},
+ thornapron:{name:'Thorn Apron',art:'🌵',text:'Attackers take 3 damage.'},
+ goldentooth:{name:'Golden Tooth',art:'🦷',text:'+40% gold from battles.'},
+ phoenixegg:{name:'Phoenix Egg',art:'🥚',text:'Once per run, revive at 30% HP.'},
+ dragonpepper:{name:'Dragon Pepper',art:'🌶',text:'Your attacks apply 1 Poison.'},
+ chefshat:  {name:"Chef's Hat",art:'🎩',text:'Card rewards offer 4 choices.'},
+};
+const RELIC_IDS=Object.keys(RELICS);
+
+/* ---------- enemies: 10 types with intents ---------- */
+const ENEMIES={
+ slime:   {name:'Broth Slime',hp:[24,32],art:'🟢',color:'#5ec95e',moves:[['attack',7],['attack',9],['defend',6]]},
+ rat:     {name:'Pantry Rat',hp:[20,28],art:'🐀',color:'#b08a6a',moves:[['attack',6],['attack',6],['buff',2]]},
+ goblin:  {name:'Goblin Sous-Chef',hp:[30,40],art:'👺',color:'#7ab648',moves:[['attack',9],['attack',12],['defend',8]]},
+ spider:  {name:'Cellar Spider',hp:[26,36],art:'🕷',color:'#8a6ac9',moves:[['attack',8],['debuff',1],['attack',11]]},
+ skeleton:{name:'Skeleton Waiter',hp:[34,44],art:'💀',color:'#e8e0cc',moves:[['attack',11],['defend',10],['attack',14]]},
+ cultist: {name:'Cultist of Salt',hp:[32,42],art:'🧂',color:'#c9b458',moves:[['buff',3],['attack',10],['attack',13]]},
+ imp:     {name:'Ember Imp',hp:[28,38],art:'👹',color:'#e06a3a',moves:[['attack',7],['attack',7],['attack',15]]},
+ golem:   {name:'Stove Golem',hp:[52,66],art:'🗿',color:'#9a8a7a',moves:[['defend',14],['attack',16],['attack',12]]},
+ knight:  {name:'Fallen Knight',hp:[48,60],art:'♞',color:'#7a9ac9',moves:[['attack',14],['defend',12],['buff',2],['attack',18]]},
+ boss:    {name:'THE DRAGON CHEF',hp:[150,150],art:'🐉',color:'#e03a3a',moves:[['attack',16],['buff',3],['attack',20],['defend',16],['attack',24]]},
+};
+const ELITE_POOL=['golem','knight','cultist'];
+const NORMAL_POOL=['slime','rat','goblin','spider','skeleton','imp','cultist'];
+
+/* ---------- run state ---------- */
+let screen='title'; // title|map|combat|draft|shop|rest|event|gameover|victory
+let P=null;         // player/run
+let mapRows=[], curNode=null, reachable=new Set();
+let combat=null, draftChoices=[], shopStock=[], eventData=null, logLines=[];
+let regions=[];     // clickable {x,y,w,h,fn}
+let selectedCard=-1, animT=0, msg='', msgT=0, particles=[];
+let stats=null;
+
+function newRun(){
+  rng=mulberry32(BASE_SEED*7919+17);
+  P={hp:60,maxhp:60,gold:99,deck:[],relics:[],floor:0,revived:false};
+  for(let i=0;i<5;i++)P.deck.push(mkCard('strike'));
+  for(let i=0;i<4;i++)P.deck.push(mkCard('defend'));
+  P.deck.push(mkCard('bash'));P.deck.push(mkCard('ember'));
+  stats={battles:0,elites:0,drafted:0,goldEarned:0,damage:0,turns:0,cardsPlayed:0};
+  genMap(); curNode=null; reachable=new Set(mapRows[0].map(n=>n.id));
+  screen='map'; say('Choose your first room on the map.');
+}
+function hasRelic(id){return P.relics.includes(id)}
+function gainRelic(id){
+  if(hasRelic(id)){P.gold+=50;say('Duplicate relic sold for 50 gold.');return}
+  P.relics.push(id);
+  if(id==='emberheart'){P.maxhp+=12;P.hp=Math.min(P.maxhp,P.hp+12)}
+  say('Relic gained: '+RELICS[id].name+' — '+RELICS[id].text);
+}
+function randomRelic(){const left=RELIC_IDS.filter(id=>!hasRelic(id));return left.length?pick(left):null}
+function say(t){msg=t;msgT=4}
+function log(t){logLines.push(t);if(logLines.length>6)logLines.shift()}
+
+/* ---------- branching map ---------- */
+function genMap(){
+  mapRows=[];
+  const rows=9;
+  for(let r=0;r<rows;r++){
+    const count=r===rows-1?1:ri(2,4);
+    const row=[];
+    for(let i=0;i<count;i++){
+      let type='battle';
+      if(r===rows-1)type='boss';
+      else if(r===rows-2)type='rest';
+      else if(r>0){
+        const roll=rng();
+        if(r>=3&&roll<0.16)type='elite';
+        else if(roll<0.30)type='event';
+        else if(roll<0.42)type='rest';
+        else if(roll<0.52)type='shop';
+      }
+      row.push({id:r+'-'+i,row:r,col:i,type,x:0,y:0,next:[],done:false});
+    }
+    mapRows.push(row);
+  }
+  for(let r=0;r<rows-1;r++){
+    const a=mapRows[r],b=mapRows[r+1];
+    for(const n of a){
+      const sorted=b.slice().sort((x,y)=>Math.abs(x.col/(Math.max(1,b.length-1))-n.col/(Math.max(1,a.length-1)))-
+                                          Math.abs(y.col/(Math.max(1,b.length-1))-n.col/(Math.max(1,a.length-1))));
+      n.next.push(sorted[0].id);
+      if(b.length>1&&rng()<0.55&&sorted[1]&&!n.next.includes(sorted[1].id))n.next.push(sorted[1].id);
+    }
+    for(const m of b) if(!a.some(n=>n.next.includes(m.id))){
+      const src=a[Math.floor(rng()*a.length)]; src.next.push(m.id);
+    }
+  }
+  for(const row of mapRows)for(const n of row){
+    const cols=mapRows[n.row].length;
+    n.x=cols===1?640:300+(n.col/(cols-1))*680;
+    n.y=600-n.row*54;
+  }
+}
+function nodeById(id){for(const row of mapRows)for(const n of row)if(n.id===id)return n;return null}
+function enterNode(n){
+  curNode=n; P.floor=n.row+1; reachable=new Set();
+  if(n.type==='battle')startCombat(false,false);
+  else if(n.type==='elite')startCombat(true,false);
+  else if(n.type==='boss')startCombat(false,true);
+  else if(n.type==='rest'){screen='rest'}
+  else if(n.type==='shop'){genShop();screen='shop'}
+  else if(n.type==='event'){genEvent();screen='event'}
+}
+function finishNode(){
+  if(curNode)curNode.done=true;
+  if(curNode&&curNode.type==='boss'){screen='victory';sWin();return}
+  reachable=new Set(curNode?curNode.next:mapRows[0].map(n=>n.id));
+  screen='map'; say('Room cleared. Choose the next step up.');
+}
+
+/* ---------- combat ---------- */
+function makeEnemy(kind,scale){
+  const base=ENEMIES[kind];
+  const hp=Math.round(ri(base.hp[0],base.hp[1])*scale);
+  return {kind,name:base.name,art:base.art,color:base.color,hp,maxhp:hp,block:0,str:0,
+          vuln:0,weak:0,poison:0,intent:null,x:0,y:0,flash:0};
+}
+function startCombat(elite,boss){
+  const scale=1+P.floor*0.07+(elite?0.45:0);
+  let foes=[];
+  if(boss)foes=[makeEnemy('boss',1)];
+  else if(elite)foes=[makeEnemy(pick(ELITE_POOL),scale)];
+  else{
+    const n=P.floor<=1?1:(rng()<0.55?2:1);
+    for(let i=0;i<n;i++)foes.push(makeEnemy(pick(NORMAL_POOL),scale));
+    if(P.floor>=6&&rng()<0.3)foes.push(makeEnemy(pick(NORMAL_POOL),scale*0.9));
+  }
+  combat={foes,elite,boss,turn:0,energy:3,maxEnergy:3,block:0,str:0,vuln:0,weak:0,
+          hand:[],draw:shuffle(P.deck.slice()),discard:[],exhaust:[],over:false};
+  if(hasRelic('castiron'))combat.block+=8;
+  if(hasRelic('whetstone'))combat.str+=1;
+  if(hasRelic('spicejar'))for(const f of foes)f.weak+=1;
+  logLines=[];
+  log(boss?'THE DRAGON CHEF blocks the kitchen door!':elite?'An elite foe guards a relic!':'Enemies approach!');
+  screen='combat';
+  startPlayerTurn(true);
+}
+function drawCards(n){
+  for(let i=0;i<n;i++){
+    if(combat.hand.length>=10)return;
+    if(!combat.draw.length){
+      if(!combat.discard.length)return;
+      combat.draw=shuffle(combat.discard);combat.discard=[];
+      log('Discard pile shuffled into draw pile.');
+    }
+    combat.hand.push(combat.draw.pop());
+  }
+}
+function startPlayerTurn(first){
+  combat.turn++; stats.turns++;
+  if(!first)combat.block=0;
+  combat.energy=combat.maxEnergy+(first&&hasRelic('coffeebean')?1:0);
+  for(const f of combat.foes)if(f.hp>0)rollIntent(f);
+  drawCards(5+(first&&hasRelic('cookbook')?1:0));
+  selectedCard=-1;
+}
+function rollIntent(f){
+  const moves=ENEMIES[f.kind].moves;
+  const m=moves[Math.floor(rng()*moves.length)];
+  f.intent={kind:m[0],value:m[1]+(m[0]==='attack'?Math.floor(P.floor/3):0)};
+}
+function intentText(f){
+  if(!f.intent)return'';
+  const v=f.intent.value;
+  if(f.intent.kind==='attack'){
+    let dmg=v+f.str; if(f.weak>0)dmg=Math.floor(dmg*0.75);
+    return '⚔ Attack '+dmg;
+  }
+  if(f.intent.kind==='defend')return '🛡 Defend '+v;
+  if(f.intent.kind==='buff')return '⬆ Buff +'+v+' Str';
+  return '☠ Debuff';
+}
+function damageEnemy(f,amount){
+  let dmg=amount;
+  if(f.vuln>0)dmg=Math.floor(dmg*1.5);
+  const blocked=Math.min(f.block,dmg); f.block-=blocked; dmg-=blocked;
+  f.hp-=dmg; f.flash=0.25; stats.damage+=dmg;
+  burst(f.x,f.y-40,'#ffb347',10);
+  log(f.name+' takes '+dmg+(blocked?' ('+blocked+' blocked)':'')+'.');
+  if(f.hp<=0)log(f.name+' is defeated!');
+}
+function damagePlayer(amount,attacker){
+  let dmg=amount;
+  if(combat.vuln>0)dmg=Math.floor(dmg*1.5);
+  const blocked=Math.min(combat.block,dmg); combat.block-=blocked; dmg-=blocked;
+  P.hp-=dmg; sHit(); burst(300,330,'#ff6b6b',12);
+  log('You take '+dmg+(blocked?' ('+blocked+' blocked)':'')+' damage.');
+  if(attacker&&hasRelic('thornapron')&&attacker.hp>0){attacker.hp-=3;log('Thorn Apron pricks '+attacker.name+' for 3.')}
+  if(P.hp<=0){
+    if(hasRelic('phoenixegg')&&!P.revived){
+      P.revived=true;P.hp=Math.round(P.maxhp*0.3);
+      log('The Phoenix Egg cracks — you revive at '+P.hp+' HP!');
+      say('Phoenix Egg revived you!');
+    }else{P.hp=0;combat.over=true;screen='gameover';sLose()}
+  }
+}
+function playCard(idx,target){
+  const card=combat.hand[idx]; if(!card)return;
+  const def=CARDS[card.id], fx=fxOf(card);
+  if(def.cost>combat.energy){say('Not enough energy for '+def.name+'.');beep(120,0.12,'square',0.05);return}
+  const needsTarget=(fx.dmg!==undefined&&!fx.aoe)||(fx.poison!==undefined&&!fx.aoe&&fx.dmg===undefined)||(fx.vuln&&!fx.aoe&&fx.dmg===undefined);
+  const alive=combat.foes.filter(f=>f.hp>0);
+  if(needsTarget&&!target){
+    if(alive.length===1)target=alive[0];
+    else{selectedCard=idx;say('Choose a target for '+def.name+'.');return}
+  }
+  combat.energy-=def.cost;
+  combat.hand.splice(idx,1);
+  stats.cardsPlayed++; sCard();
+  if(fx.block){combat.block+=fx.block;sBlock();log('You gain '+fx.block+' Block.')}
+  if(fx.str){combat.str+=fx.str;log('You gain '+fx.str+' Strength.')}
+  if(fx.energy){combat.energy+=fx.energy;log('You gain '+fx.energy+' Energy.')}
+  if(fx.heal){P.hp=Math.min(P.maxhp,P.hp+fx.heal);log('You heal '+fx.heal+' HP.')}
+  if(fx.draw)drawCards(fx.draw);
+  const targets=fx.aoe?alive.slice():(target?[target]:[]);
+  for(const t of targets){
+    if(fx.vuln){t.vuln+=fx.vuln;log(t.name+' is Vulnerable ('+t.vuln+').')}
+    if(fx.weak){t.weak+=fx.weak;log(t.name+' is Weak ('+t.weak+').')}
+    if(fx.poison){t.poison+=fx.poison;log(t.name+' is Poisoned ('+t.poison+').')}
+    if(fx.dmg!==undefined){
+      const hits=fx.hits||1;
+      for(let h=0;h<hits&&t.hp>0;h++){
+        let dmg=fx.dmg+combat.str;
+        if(combat.weak>0)dmg=Math.floor(dmg*0.75);
+        damageEnemy(t,dmg);
+        if(hasRelic('dragonpepper'))t.poison+=1;
+      }
+      sHit();
+    }
+  }
+  if(def.type==='Power'||fx.exhaust)combat.exhaust.push(card);
+  else combat.discard.push(card);
+  selectedCard=-1;
+  checkCombatEnd();
+}
+function checkCombatEnd(){
+  if(combat.over)return;
+  if(combat.foes.every(f=>f.hp<=0)){
+    combat.over=true; stats.battles++;
+    if(combat.elite)stats.elites++;
+    let gold=combat.boss?150:combat.elite?ri(35,55):ri(12,28);
+    if(hasRelic('goldentooth'))gold=Math.round(gold*1.4);
+    P.gold+=gold; stats.goldEarned+=gold; sCoin();
+    if(hasRelic('ladle'))P.hp=Math.min(P.maxhp,P.hp+4);
+    log('Victory! +'+gold+' gold.');
+    if(combat.boss){finishNode();return}
+    if(combat.elite){const r=randomRelic();if(r)gainRelic(r)}
+    genDraft();
+    screen='draft';
+  }
+}
+function endTurn(){
+  if(screen!=='combat'||combat.over)return;
+  combat.discard.push(...combat.hand); combat.hand=[]; selectedCard=-1;
+  for(const f of combat.foes){
+    if(f.hp<=0)continue;
+    if(f.poison>0){f.hp-=f.poison;log(f.name+' takes '+f.poison+' poison damage.');f.poison--;f.flash=0.25}
+    if(f.hp<=0){log(f.name+' succumbs to poison!');continue}
+    f.block=0;
+    const it=f.intent;
+    if(it.kind==='attack'){
+      let dmg=it.value+f.str; if(f.weak>0)dmg=Math.floor(dmg*0.75);
+      log(f.name+' attacks for '+dmg+'.');
+      damagePlayer(dmg,f);
+      if(screen==='gameover')return;
+    }else if(it.kind==='defend'){f.block+=it.value;log(f.name+' gains '+it.value+' Block.')}
+    else if(it.kind==='buff'){f.str+=it.value;log(f.name+' gains '+it.value+' Strength.')}
+    else{combat.vuln+=1;combat.weak+=1;log(f.name+' hexes you: +1 Vulnerable, +1 Weak.')}
+    if(f.vuln>0)f.vuln--; if(f.weak>0)f.weak--;
+  }
+  if(combat.vuln>0)combat.vuln--; if(combat.weak>0)combat.weak--;
+  if(checkCombatEnd(),combat.over)return;
+  startPlayerTurn(false);
+}
+
+/* ---------- draft / shop / rest / event ---------- */
+function draftPoolCard(){
+  const roll=rng();
+  const rarity=roll<0.55?'common':roll<0.87?'uncommon':'rare';
+  const opts=POOL.filter(id=>CARDS[id].rarity===rarity);
+  return pick(opts);
+}
+function genDraft(){
+  const n=hasRelic('chefshat')?4:3;
+  draftChoices=[];
+  while(draftChoices.length<n){
+    const id=draftPoolCard();
+    if(!draftChoices.some(c=>c.id===id))draftChoices.push(mkCard(id));
+  }
+}
+function genShop(){
+  shopStock=[];
+  for(let i=0;i<4;i++){
+    const id=draftPoolCard();
+    const price=CARDS[id].rarity==='rare'?ri(140,180):CARDS[id].rarity==='uncommon'?ri(70,100):ri(40,60);
+    shopStock.push({kind:'card',card:mkCard(id),price,sold:false});
+  }
+  const r=randomRelic();
+  if(r)shopStock.push({kind:'relic',relic:r,price:ri(130,170),sold:false});
+  shopStock.push({kind:'heal',price:40,sold:false});
+  shopStock.push({kind:'remove',price:60,sold:false});
+}
+const EVENTS=[
+ {title:'The Talking Cauldron',text:'A cauldron bubbles by itself. "Taste, chef, and be changed."',
+  choices:[{label:'Taste it (heal 12)',fn:()=>{P.hp=Math.min(P.maxhp,P.hp+12);return 'Warmth spreads. +12 HP.'}},
+           {label:'Add a rare spice (gain a rare card)',fn:()=>{const id=pick(POOL.filter(k=>CARDS[k].rarity==='rare'));P.deck.push(mkCard(id));stats.drafted++;return 'You learn '+CARDS[id].name+'.'}},
+           {label:'Walk away',fn:()=>'The cauldron sighs.'}]},
+ {title:'Abandoned Pantry',text:'Shelves of untouched ingredients, guarded by nothing but dust.',
+  choices:[{label:'Loot it (+70 gold)',fn:()=>{P.gold+=70;stats.goldEarned+=70;return '+70 gold.'}},
+           {label:'Cook a feast (upgrade a random card)',fn:()=>{const c=pick(P.deck.filter(c=>!c.up));if(c){c.up=true;return CARDS[c.id].name+' upgraded!'}return 'Nothing left to improve.'}},
+           {label:'Rest among the sacks (heal 8)',fn:()=>{P.hp=Math.min(P.maxhp,P.hp+8);return '+8 HP.'}}]},
+ {title:'The Wandering Taster',text:'A masked taster offers a bargain: blood for brilliance.',
+  choices:[{label:'Lose 8 HP, gain a relic',fn:()=>{P.hp-=8;const r=randomRelic();if(r)gainRelic(r);if(P.hp<=0)P.hp=1;return 'A fair trade, probably.'}},
+           {label:'Pay 60 gold, upgrade 2 cards',fn:()=>{if(P.gold<60)return 'You cannot afford it.';P.gold-=60;let n=0;for(const c of shuffle(P.deck.slice())){if(!c.up&&n<2){c.up=true;n++}}return n+' cards upgraded.'}},
+           {label:'Refuse politely',fn:()=>'The taster bows and vanishes.'}]},
+];
+function genEvent(){eventData=pick(EVENTS)}
+
+/* ---------- particles ---------- */
+function burst(x,y,color,n){for(let i=0;i<(n||14);i++){const a=Math.random()*Math.PI*2,s=40+Math.random()*110;
+  particles.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s-40,life:0.6+Math.random()*0.4,color})}}
+
+/* ---------- drawing ---------- */
+function rr(x,y,w,h,r){ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath()}
+function wrap(t,x,y,maxW,lh,align){
+  const words=t.split(' ');let line='',yy=y;
+  for(const w of words){const test=line?line+' '+w:w;
+    if(ctx.measureText(test).width>maxW&&line){ctx.fillText(line,align==='center'?x:x,yy);yy+=lh;line=w}else line=test}
+  if(line)ctx.fillText(line,x,yy);
+  return yy;
+}
+function button(x,y,w,h,label,fn,hot){
+  ctx.fillStyle=hot?'#a34d16':'rgba(90,45,20,0.9)';rr(x,y,w,h,10);ctx.fill();
+  ctx.strokeStyle=hot?'#ffd76a':'rgba(255,183,120,.55)';ctx.lineWidth=2;rr(x,y,w,h,10);ctx.stroke();
+  ctx.fillStyle='#ffe9d5';ctx.font='bold 19px Georgia';ctx.textAlign='center';
+  ctx.fillText(label,x+w/2,y+h/2+7);ctx.textAlign='left';
+  regions.push({x,y,w,h,fn});
+}
+function draw(){
+  regions=[];
+  const bg=ctx.createLinearGradient(0,0,0,H);
+  bg.addColorStop(0,'#2e1608');bg.addColorStop(1,'#160b06');
+  ctx.fillStyle=bg;ctx.fillRect(0,0,W,H);
+  // ember motes
+  ctx.fillStyle='rgba(255,160,80,0.5)';
+  for(let i=0;i<26;i++){const x=(i*173+animT*22*(1+i%3))%W,y=H-((i*97+animT*34*(1+i%4))%H);
+    ctx.beginPath();ctx.arc(x,y,1.6,0,7);ctx.fill()}
+  if(screen==='title'){drawMap(true);drawTitle()}
+  else if(screen==='map')drawMap(false);
+  else if(screen==='combat')drawCombat();
+  else if(screen==='draft')drawDraft();
+  else if(screen==='shop')drawShop();
+  else if(screen==='rest')drawRest();
+  else if(screen==='event')drawEvent();
+  else if(screen==='gameover')drawEnd(false);
+  else if(screen==='victory')drawEnd(true);
+  if(P&&screen!=='title')drawTopBar();
+  for(const p of particles){ctx.globalAlpha=clamp(p.life,0,1);ctx.fillStyle=p.color;
+    ctx.beginPath();ctx.arc(p.x,p.y,3,0,7);ctx.fill()}
+  ctx.globalAlpha=1;
+  if(msgT>0&&screen!=='combat'&&screen!=='title'&&screen!=='gameover'&&screen!=='victory'){
+    ctx.fillStyle='rgba(20,10,4,0.85)';rr(240,H-64,800,44,10);ctx.fill();
+    ctx.strokeStyle='rgba(255,183,120,.5)';rr(240,H-64,800,44,10);ctx.stroke();
+    ctx.fillStyle='#ffe9a3';ctx.font='italic 19px Georgia';ctx.textAlign='center';
+    ctx.fillText(msg,W/2,H-36);ctx.textAlign='left';
+  }
+}
+function drawTopBar(){
+  ctx.fillStyle='rgba(16,8,3,0.82)';ctx.fillRect(0,0,W,52);
+  ctx.fillStyle='#ffb3b3';ctx.font='bold 21px Georgia';
+  ctx.fillText('♥ '+P.hp+' / '+P.maxhp,26,34);
+  ctx.fillStyle='#ffd76a';ctx.fillText('◉ '+P.gold+' gold',210,34);
+  ctx.fillStyle='#f7e8d5';ctx.fillText('Floor '+Math.max(1,P.floor)+' / 9',380,34);
+  ctx.fillText('Deck '+P.deck.length,540,34);
+  ctx.font='20px Georgia';
+  let x=660;
+  for(const id of P.relics){ctx.fillText(RELICS[id].art,x,34);x+=34}
+  ctx.fillStyle='#c99b78';ctx.font='italic 16px Georgia';ctx.textAlign='right';
+  ctx.fillText(muted?'sound off (M)':'M mute',W-24,34);ctx.textAlign='left';
+}
+const NODE_STYLE={battle:['⚔','#c96a3a','Battle'],elite:['★','#e03a3a','Elite'],rest:['🔥','#5ec95e','Rest'],
+                  shop:['◉','#ffd76a','Shop'],event:['?','#8a6ac9','Event'],boss:['🐉','#ff2a2a','BOSS']};
+function drawMap(behindTitle){
+  ctx.fillStyle='#ffe9a3';ctx.font='bold 30px Georgia';ctx.textAlign='center';
+  if(!behindTitle)ctx.fillText('The Dungeon Kitchen — choose your path',W/2,92);
+  ctx.textAlign='left';
+  for(const row of mapRows)for(const n of row)for(const nid of n.next){
+    const m=nodeById(nid);
+    ctx.strokeStyle=n.done?'rgba(255,215,106,0.75)':'rgba(255,183,120,0.28)';
+    ctx.lineWidth=n.done?3:2;ctx.setLineDash([6,6]);
+    ctx.beginPath();ctx.moveTo(n.x,n.y);ctx.lineTo(m.x,m.y);ctx.stroke();ctx.setLineDash([]);
+  }
+  for(const row of mapRows)for(const n of row){
+    const [icon,color,label]=NODE_STYLE[n.type];
+    const can=reachable.has(n.id)&&!behindTitle;
+    const pulse=can?1+Math.sin(animT*4)*0.08:1;
+    const r=(n.type==='boss'?34:26)*pulse;
+    ctx.fillStyle=n.done?'#5a3a1a':can?color:'rgba(70,45,30,0.9)';
+    ctx.beginPath();ctx.arc(n.x,n.y,r,0,7);ctx.fill();
+    ctx.strokeStyle=can?'#ffe9a3':'rgba(255,183,120,.4)';ctx.lineWidth=can?3:2;
+    ctx.beginPath();ctx.arc(n.x,n.y,r,0,7);ctx.stroke();
+    ctx.font=(n.type==='boss'?'30px':'22px')+' Georgia';ctx.textAlign='center';
+    ctx.fillStyle='#fff3e0';ctx.fillText(n.done?'✓':icon,n.x,n.y+8);
+    ctx.font='14px Georgia';ctx.fillStyle=can?'#ffe9a3':'#a87f5f';
+    ctx.fillText(label,n.x,n.y+r+16);ctx.textAlign='left';
+    if(can)regions.push({x:n.x-r,y:n.y-r,w:r*2,h:r*2,fn:()=>enterNode(n)});
+  }
+  if(curNode){ctx.strokeStyle='#fff';ctx.lineWidth=2.5;
+    ctx.beginPath();ctx.arc(curNode.x,curNode.y,36+Math.sin(animT*3)*3,0,7);ctx.stroke()}
+}
+function drawTitle(){
+  ctx.fillStyle='rgba(12,5,2,0.58)';ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+  ctx.fillStyle='#ffd76a';ctx.font='bold 96px Georgia';ctx.fillText('EMBERDECK',W/2,225);
+  ctx.fillStyle='#ffb37a';ctx.font='italic 32px Georgia';
+  ctx.fillText('Dungeon Kitchen Deckbuilder',W/2,278);
+  ctx.fillStyle='#f7e8d5';ctx.font='22px Georgia';
+  ctx.fillText('Climb the branching map: battles, elites, rests, shops, events.',W/2,342);
+  ctx.fillText('Draft from 26 cards, collect 12 relics, read enemy intents,',W/2,376);
+  ctx.fillText('and defeat THE DRAGON CHEF on floor 9.',W/2,410);
+  const pulse=0.65+0.35*Math.sin(animT*3);
+  ctx.fillStyle='rgba(255,215,106,'+pulse+')';ctx.font='bold 30px Georgia';
+  ctx.fillText('Click / press ENTER to start the run',W/2,492);
+  ctx.fillStyle='#c99b78';ctx.font='18px Georgia';
+  ctx.fillText('Mouse or touch · keys 1–5 play cards · E ends turn · M mute',W/2,540);
+  ctx.textAlign='left';
+}
+function drawCardFace(card,x,y,w,h,opts){
+  opts=opts||{};
+  const def=CARDS[card.id];
+  const rarityColor={starter:'#9a8a7a',common:'#c9c9c9',uncommon:'#5ab0e0',rare:'#ffd76a'}[def.rarity];
+  ctx.save();
+  if(opts.dim)ctx.globalAlpha=0.45;
+  ctx.fillStyle='#2a1a10';rr(x,y,w,h,12);ctx.fill();
+  ctx.strokeStyle=opts.selected?'#5fffc0':rarityColor;ctx.lineWidth=opts.selected?4:2.5;rr(x,y,w,h,12);ctx.stroke();
+  ctx.fillStyle=def.type==='Attack'?'#7a2410':def.type==='Power'?'#4a2a6a':'#1d4a5a';
+  rr(x+6,y+6,w-12,34,8);ctx.fill();
+  ctx.fillStyle='#ffe9d5';ctx.font='bold '+Math.max(13,w*0.105)+'px Georgia';ctx.textAlign='center';
+  ctx.fillText(def.name+(card.up?'+':''),x+w/2,y+29);
+  ctx.font=Math.round(h*0.24)+'px Georgia';ctx.fillText(def.art,x+w/2,y+h*0.52);
+  ctx.fillStyle='#c99b78';ctx.font='italic '+Math.max(11,w*0.085)+'px Georgia';
+  ctx.fillText(def.type+' · '+def.rarity,x+w/2,y+h*0.63);
+  ctx.fillStyle='#f7e8d5';ctx.font=Math.max(12,w*0.09)+'px Georgia';
+  wrap(cardText(card.id,card.up),x+w/2,y+h*0.74,w-18,h*0.11,'center');
+  // cost gem
+  ctx.fillStyle=combat&&def.cost>combat.energy&&opts.inHand?'#7a3a3a':'#e08a2a';
+  ctx.beginPath();ctx.arc(x+4,y+4,17,0,7);ctx.fill();
+  ctx.strokeStyle='#ffe9a3';ctx.lineWidth=2;ctx.beginPath();ctx.arc(x+4,y+4,17,0,7);ctx.stroke();
+  ctx.fillStyle='#fff';ctx.font='bold 19px Georgia';ctx.fillText(String(def.cost),x+4,y+11);
+  ctx.restore();ctx.textAlign='left';
+}
+function drawCombat(){
+  // player
+  const px=300,py=296;
+  ctx.fillStyle='rgba(0,0,0,0.4)';ctx.beginPath();ctx.ellipse(px,py+92,86,18,0,0,7);ctx.fill();
+  ctx.font='110px Georgia';ctx.textAlign='center';ctx.fillText('👨‍🍳',px,py+40);
+  ctx.fillStyle='#ffe9a3';ctx.font='bold 22px Georgia';ctx.fillText('You, the Chef',px,py+122);
+  drawHpBar(px-90,py+134,180,P.hp,P.maxhp,'#5ec95e');
+  ctx.font='18px Georgia';ctx.fillStyle='#f7e8d5';
+  let status='';
+  if(combat.block>0)status+='🛡 '+combat.block+'  ';
+  if(combat.str>0)status+='⬆ Str '+combat.str+'  ';
+  if(combat.vuln>0)status+='Vuln '+combat.vuln+'  ';
+  if(combat.weak>0)status+='Weak '+combat.weak;
+  ctx.fillText(status,px,py+176);
+  ctx.textAlign='left';
+  // enemies
+  const foes=combat.foes;
+  foes.forEach((f,i)=>{
+    f.x=foes.length===1?920:760+i*260; f.y=292;
+    if(f.hp<=0){ctx.globalAlpha=0.25}
+    ctx.fillStyle='rgba(0,0,0,0.4)';ctx.beginPath();ctx.ellipse(f.x,f.y+92,80,16,0,0,7);ctx.fill();
+    if(f.flash>0){ctx.fillStyle='rgba(255,80,80,0.35)';ctx.beginPath();ctx.arc(f.x,f.y,86,0,7);ctx.fill()}
+    ctx.font=(f.kind==='boss'?'150px':'104px')+' Georgia';ctx.textAlign='center';
+    ctx.fillText(f.art,f.x,f.y+40);
+    // intent bubble
+    if(f.hp>0){
+      ctx.fillStyle='rgba(20,10,4,0.9)';rr(f.x-78,f.y-168,156,40,10);ctx.fill();
+      ctx.strokeStyle=f.intent&&f.intent.kind==='attack'?'#ff6b6b':'#ffb37a';ctx.lineWidth=2;
+      rr(f.x-78,f.y-168,156,40,10);ctx.stroke();
+      ctx.fillStyle='#ffe9d5';ctx.font='bold 19px Georgia';
+      ctx.fillText(intentText(f),f.x,f.y-142);
+    }
+    ctx.fillStyle='#ffe9a3';ctx.font='bold 20px Georgia';ctx.fillText(f.name,f.x,f.y+122);
+    drawHpBar(f.x-84,f.y+134,168,Math.max(0,f.hp),f.maxhp,'#e03a3a');
+    ctx.font='17px Georgia';ctx.fillStyle='#f7e8d5';
+    let st='';
+    if(f.block>0)st+='🛡 '+f.block+'  ';
+    if(f.str>0)st+='⬆ '+f.str+'  ';
+    if(f.vuln>0)st+='Vuln '+f.vuln+'  ';
+    if(f.weak>0)st+='Weak '+f.weak+'  ';
+    if(f.poison>0)st+='☠ '+f.poison;
+    ctx.fillText(st,f.x,f.y+176);
+    ctx.globalAlpha=1;ctx.textAlign='left';
+    if(f.hp>0)regions.push({x:f.x-90,y:f.y-110,w:180,h:220,fn:()=>{
+      if(selectedCard>=0)playCard(selectedCard,f);
+    }});
+  });
+  // log
+  ctx.fillStyle='rgba(16,8,3,0.75)';rr(36,74,430,150,10);ctx.fill();
+  ctx.strokeStyle='rgba(255,183,120,.35)';rr(36,74,430,150,10);ctx.stroke();
+  ctx.fillStyle='#e8cfae';ctx.font='16px Georgia';
+  logLines.forEach((l,i)=>ctx.fillText(l,52,104+i*22));
+  // energy orb
+  ctx.fillStyle='#e08a2a';ctx.beginPath();ctx.arc(84,618,42,0,7);ctx.fill();
+  ctx.strokeStyle='#ffe9a3';ctx.lineWidth=3;ctx.beginPath();ctx.arc(84,618,42,0,7);ctx.stroke();
+  ctx.fillStyle='#fff';ctx.font='bold 30px Georgia';ctx.textAlign='center';
+  ctx.fillText(combat.energy+'/'+combat.maxEnergy,84,629);
+  ctx.font='15px Georgia';ctx.fillStyle='#ffb37a';ctx.fillText('ENERGY',84,682);
+  // piles
+  ctx.fillStyle='#f7e8d5';ctx.font='17px Georgia';
+  ctx.fillText('Draw '+combat.draw.length,180,600);
+  ctx.fillText('Discard '+combat.discard.length,180,628);
+  ctx.fillText('Exhaust '+combat.exhaust.length,180,656);
+  ctx.fillText('Turn '+combat.turn,180,684);
+  ctx.textAlign='left';
+  // hand
+  const hand=combat.hand, cw=146,ch=210;
+  const totalW=hand.length*(cw-14);
+  let hx=640-totalW/2+40;
+  hand.forEach((card,i)=>{
+    const lift=(selectedCard===i)?-26:0;
+    drawCardFace(card,hx+i*(cw-14),492+lift,cw,ch,{inHand:true,selected:selectedCard===i,
+      dim:CARDS[card.id].cost>combat.energy});
+    ctx.fillStyle='rgba(255,233,163,0.9)';ctx.font='bold 15px Georgia';ctx.textAlign='center';
+    ctx.fillText(String(i+1),hx+i*(cw-14)+cw/2,486+lift);ctx.textAlign='left';
+    const idx=i;
+    regions.push({x:hx+i*(cw-14),y:492+lift,w:cw,h:ch,fn:()=>playCard(idx,null)});
+  });
+  button(1096,596,150,56,'End Turn ⏎',endTurn,true);
+  if(selectedCard>=0){ctx.fillStyle='#5fffc0';ctx.font='italic 19px Georgia';ctx.textAlign='center';
+    ctx.fillText('Click an enemy to target '+CARDS[combat.hand[selectedCard].id].name,W/2,86);ctx.textAlign='left'}
+}
+function drawHpBar(x,y,w,hp,max,color){
+  ctx.fillStyle='rgba(255,255,255,0.14)';rr(x,y,w,18,8);ctx.fill();
+  ctx.fillStyle=color;if(hp>0){rr(x,y,w*clamp(hp/max,0,1),18,8);ctx.fill()}
+  ctx.fillStyle='#fff';ctx.font='bold 14px Georgia';ctx.textAlign='center';
+  ctx.fillText(hp+' / '+max,x+w/2,y+14);ctx.textAlign='left';
+}
+function drawDraft(){
+  ctx.textAlign='center';ctx.fillStyle='#ffd76a';ctx.font='bold 42px Georgia';
+  ctx.fillText('Victory! Draft a card',W/2,140);
+  ctx.fillStyle='#f7e8d5';ctx.font='20px Georgia';
+  ctx.fillText('Add one card to your deck ('+P.deck.length+' cards) — or skip to keep it lean.',W/2,180);
+  ctx.textAlign='left';
+  const cw=190,ch=266,total=draftChoices.length*(cw+36)-36;
+  draftChoices.forEach((card,i)=>{
+    const x=W/2-total/2+i*(cw+36),y=220;
+    drawCardFace(card,x,y,cw,ch,{});
+    regions.push({x,y,w:cw,h:ch,fn:()=>{P.deck.push(card);stats.drafted++;sCard();
+      say(CARDS[card.id].name+' added to your deck.');finishNode()}});
+  });
+  button(W/2-90,540,180,52,'Skip draft',()=>{say('Draft skipped — lean deck.');finishNode()},false);
+}
+function drawShop(){
+  ctx.textAlign='center';ctx.fillStyle='#ffd76a';ctx.font='bold 42px Georgia';
+  ctx.fillText('The Merchant’s Stall',W/2,118);
+  ctx.fillStyle='#f7e8d5';ctx.font='20px Georgia';
+  ctx.fillText('You have '+P.gold+' gold. Click to buy.',W/2,152);ctx.textAlign='left';
+  let x=90;const y=196;
+  for(const item of shopStock){
+    if(item.kind==='card'){
+      drawCardFace(item.card,x,y,168,236,{dim:item.sold||P.gold<item.price});
+      ctx.fillStyle=item.sold?'#8a7a6a':'#ffd76a';ctx.font='bold 20px Georgia';ctx.textAlign='center';
+      ctx.fillText(item.sold?'SOLD':'◉ '+item.price,x+84,y+272);ctx.textAlign='left';
+      const it=item,cx=x;
+      regions.push({x:cx,y,w:168,h:250,fn:()=>buy(it)});
+      x+=196;
+    }
+  }
+  let bx=90;const by=500;
+  for(const item of shopStock){
+    if(item.kind==='card')continue;
+    const label=item.kind==='relic'?RELICS[item.relic].art+' '+RELICS[item.relic].name:
+                item.kind==='heal'?'♥ Heal 20 HP':'✂ Remove a card';
+    const sub=item.kind==='relic'?RELICS[item.relic].text:item.kind==='heal'?'Patch up before the climb':'Thin your deck (removes a Strike/Defend)';
+    ctx.fillStyle='rgba(42,26,16,0.95)';rr(bx,by,340,96,12);ctx.fill();
+    ctx.strokeStyle=item.sold?'#6a5a4a':'#ffd76a';ctx.lineWidth=2;rr(bx,by,340,96,12);ctx.stroke();
+    ctx.fillStyle=item.sold?'#8a7a6a':'#ffe9d5';ctx.font='bold 20px Georgia';
+    ctx.fillText(item.sold?'SOLD':label,bx+18,by+36);
+    ctx.font='16px Georgia';ctx.fillStyle='#c99b78';wrap(sub,bx+18,by+62,300,20);
+    ctx.fillStyle='#ffd76a';ctx.font='bold 19px Georgia';ctx.textAlign='right';
+    ctx.fillText('◉ '+item.price,bx+322,by+36);ctx.textAlign='left';
+    const it=item,cx=bx;
+    regions.push({x:cx,y:by,w:340,h:96,fn:()=>buy(it)});
+    bx+=368;
+  }
+  button(W/2-110,634,220,52,'Leave shop →',finishNode,true);
+}
+function buy(item){
+  if(item.sold)return;
+  if(P.gold<item.price){say('Not enough gold.');beep(120,0.12,'square',0.05);return}
+  P.gold-=item.price;item.sold=true;sCoin();
+  if(item.kind==='card'){P.deck.push(item.card);stats.drafted++;say(CARDS[item.card.id].name+' bought.')}
+  else if(item.kind==='relic')gainRelic(item.relic);
+  else if(item.kind==='heal'){P.hp=Math.min(P.maxhp,P.hp+20);say('Healed 20 HP.')}
+  else if(item.kind==='remove'){
+    const idx=P.deck.findIndex(c=>c.id==='strike'||c.id==='defend');
+    if(idx>=0){const gone=P.deck.splice(idx,1)[0];say('Removed '+CARDS[gone.id].name+' from your deck.')}
+    else say('No basic card to remove.');
+  }
+}
+function drawRest(){
+  ctx.textAlign='center';
+  ctx.font='90px Georgia';ctx.fillText('🔥',W/2,210);
+  ctx.fillStyle='#ffd76a';ctx.font='bold 42px Georgia';ctx.fillText('Campfire Rest',W/2,286);
+  ctx.fillStyle='#f7e8d5';ctx.font='21px Georgia';
+  ctx.fillText('The dungeon kitchen is quiet here. Choose one:',W/2,330);
+  ctx.textAlign='left';
+  const healAmt=Math.round(P.maxhp*0.3);
+  button(W/2-330,380,300,64,'♥ Heal '+healAmt+' HP',()=>{
+    P.hp=Math.min(P.maxhp,P.hp+healAmt);say('Rested. +'+healAmt+' HP.');finishNode()},true);
+  button(W/2+30,380,300,64,'⬆ Upgrade a card',()=>{
+    const opts=P.deck.filter(c=>!c.up);
+    if(opts.length){const c=pick(opts);c.up=true;say(CARDS[c.id].name+' upgraded to '+CARDS[c.id].name+'+!')}
+    else say('Every card is already upgraded.');
+    finishNode()},false);
+  ctx.fillStyle='#c99b78';ctx.font='italic 17px Georgia';ctx.textAlign='center';
+  ctx.fillText('Upgrading improves a random card in your deck ('+P.deck.filter(c=>c.up).length+' already upgraded).',W/2,500);
+  ctx.textAlign='left';
+}
+function drawEvent(){
+  ctx.textAlign='center';
+  ctx.fillStyle='#c9a8ff';ctx.font='bold 42px Georgia';ctx.fillText('? '+eventData.title,W/2,170);
+  ctx.fillStyle='#f7e8d5';ctx.font='italic 22px Georgia';
+  wrap(eventData.text,W/2,224,820,30,'center');
+  ctx.textAlign='left';
+  eventData.choices.forEach((ch,i)=>{
+    button(W/2-320,320+i*92,640,68,ch.label,()=>{const out=ch.fn();say(out);finishNode()},i===0);
+  });
+}
+function drawEnd(won){
+  if(won)drawMap(true);
+  ctx.fillStyle='rgba(12,5,2,0.66)';ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+  ctx.fillStyle=won?'#ffd76a':'#ff8a8a';ctx.font='bold 76px Georgia';
+  ctx.fillText(won?'THE DRAGON CHEF FALLS!':'THE KITCHEN CLAIMS YOU',W/2,238);
+  ctx.fillStyle='#f7e8d5';ctx.font='24px Georgia';
+  ctx.fillText(won?'You are the new Head Chef of the dungeon.':'You fell on floor '+Math.max(1,P.floor)+' of 9.',W/2,296);
+  ctx.font='21px Georgia';ctx.fillStyle='#e8cfae';
+  const lines=[
+    'Battles won: '+stats.battles+'   Elites slain: '+stats.elites,
+    'Cards drafted: '+stats.drafted+'   Deck size: '+P.deck.length+'   Relics: '+P.relics.length,
+    'Damage dealt: '+stats.damage+'   Cards played: '+stats.cardsPlayed+'   Turns: '+stats.turns,
+    'Gold earned: '+stats.goldEarned+'   HP remaining: '+P.hp+' / '+P.maxhp,
+  ];
+  lines.forEach((l,i)=>ctx.fillText(l,W/2,356+i*38));
+  const pulse=0.65+0.35*Math.sin(animT*3);
+  ctx.fillStyle='rgba(255,215,106,'+pulse+')';ctx.font='bold 28px Georgia';
+  ctx.fillText('Click / press ENTER for a new run',W/2,566);
+  ctx.textAlign='left';
+}
+
+/* ---------- input ---------- */
+function toGame(e){
+  const r=cv.getBoundingClientRect();
+  const t=e.touches?e.touches[0]:e;
+  return{x:(t.clientX-r.left)*W/r.width,y:(t.clientY-r.top)*H/r.height};
+}
+function handleClick(p){
+  if(screen==='title'){newRun();return}
+  if(screen==='gameover'||screen==='victory'){newRun();return}
+  for(let i=regions.length-1;i>=0;i--){
+    const r=regions[i];
+    if(p.x>=r.x&&p.x<=r.x+r.w&&p.y>=r.y&&p.y<=r.y+r.h){r.fn();return}
+  }
+  if(screen==='combat')selectedCard=-1;
+}
+cv.addEventListener('mousedown',e=>handleClick(toGame(e)));
+cv.addEventListener('touchstart',e=>{e.preventDefault();handleClick(toGame(e))},{passive:false});
+document.addEventListener('keydown',e=>{
+  const k=e.key.toLowerCase();
+  if(k==='enter'){if(screen==='title'||screen==='gameover'||screen==='victory')newRun();
+    else if(screen==='combat')endTurn();e.preventDefault()}
+  else if(k==='e'&&screen==='combat')endTurn();
+  else if(k==='m'){muted=!muted;say(muted?'Sound off':'Sound on')}
+  else if(screen==='combat'&&k>='1'&&k<='9'){
+    const idx=parseInt(k,10)-1;
+    if(combat.hand[idx])playCard(idx,null);
+  }
+});
+function fit(){const s=Math.min(innerWidth/W,innerHeight/H);
+  cv.style.width=(W*s)+'px';cv.style.height=(H*s)+'px'}
+addEventListener('resize',fit);fit();
+
+/* ---------- loop ---------- */
+let lastTs=0;
+function update(ts){
+  const dt=Math.min(0.05,(ts-lastTs)/1000||0);lastTs=ts;animT+=dt;
+  if(msgT>0)msgT-=dt;
+  if(combat)for(const f of combat.foes)if(f.flash>0)f.flash-=dt;
+  for(const p of particles){p.x+=p.vx*dt;p.y+=p.vy*dt;p.vy+=220*dt;p.life-=dt}
+  particles=particles.filter(p=>p.life>0);
+  draw();
+  requestAnimationFrame(update);
+}
+
+/* ---------- deterministic screenshot states ---------- */
+newRun();
+if(SHOT==='start'){screen='title'}
+else if(SHOT==='map'){
+  // mark a believable path up the map
+  let node=mapRows[0][0];
+  for(let r=0;r<4&&node;r++){node.done=true;curNode=node;
+    node=node.next.length?nodeById(node.next[0]):null}
+  P.floor=5;P.hp=44;P.gold=163;P.relics=['castiron','ladle'];
+  reachable=new Set(curNode?curNode.next:[]);
+  screen='map';say('Room cleared. Choose the next step up — an elite guards a relic.');
+}
+else if(SHOT==='play'){
+  P.floor=4;P.hp=47;P.gold=163;P.relics=['castiron','whetstone','ladle'];
+  P.deck.push(mkCard('flambe'),mkCard('sharpen'),mkCard('twinfork',true),mkCard('broth'));
+  curNode=mapRows[3][0];
+  startCombat(false,false);
+  combat.foes=[makeEnemy('goblin',1.15),makeEnemy('spider',1.1)];
+  combat.foes[0].hp=26;combat.foes[0].vuln=2;combat.foes[0].intent={kind:'attack',value:12};
+  combat.foes[1].hp=19;combat.foes[1].poison=4;combat.foes[1].intent={kind:'debuff',value:1};
+  combat.block=8;combat.str=2;combat.energy=2;combat.turn=3;
+  combat.hand=[mkCard('cleaver'),mkCard('flambe'),mkCard('broth'),mkCard('twinfork',true),mkCard('ember')];
+  combat.draw=P.deck.slice(0,7);combat.discard=P.deck.slice(7,11);combat.exhaust=[mkCard('snack')];
+  logLines=['Goblin Sous-Chef takes 9 damage.','You gain 8 Block.','Cellar Spider is Poisoned (4).','Sharpen Knives: +2 Strength.'];
+  screen='combat';
+}
+else if(SHOT==='end'){
+  let node=mapRows[0][0];
+  for(let r=0;r<9&&node;r++){node.done=true;curNode=node;
+    node=node.next.length?nodeById(node.next[0]):null}
+  P.floor=9;P.hp=31;P.maxhp=72;P.gold=214;
+  P.relics=['emberheart','castiron','whetstone','ladle','dragonpepper'];
+  for(let i=0;i<9;i++)P.deck.push(mkCard(POOL[i%POOL.length],i%3===0));
+  stats={battles:11,elites:2,drafted:9,goldEarned:486,damage:612,turns:47,cardsPlayed:96};
+  screen='victory';
+}
+requestAnimationFrame(update);
+</script>
+</body>
+</html>
