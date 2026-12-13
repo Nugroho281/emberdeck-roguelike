@@ -1,4 +1,6 @@
 // EMBERDECK — Dungeon Kitchen Deckbuilder
+// A roguelike deckbuilder: branching 9-floor map, 26 draftable cards,
+// 12 relics, enemy intents, and the Dragon Chef waiting on top.
 // Entry point for the make.fun "Best Roguelike Deckbuilder Game" bounty
 // (Node 22+, standard library only).
 //
